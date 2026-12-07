@@ -1,4 +1,5 @@
 # This is a class file that contains common utilities for using cameras.
+from re import PatternError
 
 import cv2
 import numpy as np
@@ -8,11 +9,20 @@ from collections import deque
 from datetime import datetime
 import time
 
+# Default checkerboard pattern dimensions for calibration.
+PATTERN = (9, 6)
+
 class Frame():
     """Class to hold a frame from the camera, along with relevant metadata.
     It will also contain some useful frame processing methods.
     """
     def __init__(self, frame: np.ndarray|None = None, timestamp: float|None = None):
+        """
+
+        Args:
+            frame: (np.ndarray) The frame pulled off the camera.
+            timestamp: (int) The timestamp of the frame.
+        """
         self.frame = frame
         self.timestamp = timestamp
         # Convert timestamp to str for display.
@@ -44,6 +54,10 @@ class Camera():
         # Get some camera parameters.
         self.width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         self.height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        # Make a calibrator object.
+        # TODO: Does this make more sense in CameraPair, or should I keep this here and just have a method there that
+        #       does the joint calibration based on the single? Or a CalibratorPair object that handles that?
+        self.calibrator = Calibrator()
 
     def capture(self):
         """Read off a frame from the camera and stores it in self.most_recent_frame.
@@ -66,6 +80,12 @@ class CameraPair():
     This class also includes methods for parallel reading from each camera via multithreading.
     """
     def __init__(self, camera_1: Camera, camera_2: Camera):
+        """
+
+        Args:
+             camera_1: (Camera) The left-hand camera.
+             camera_2: (Camera) The right-hand camera.
+        """
         self.camera_1 = camera_1
         self.camera_2 = camera_2
 
@@ -86,3 +106,184 @@ class CameraPair():
         # Wait for the threads to stop.
         for thread in self.threads:
             thread.join()
+
+class Calibrator():
+    """Class to hold the methods and parameters associated with camera calibration. Each camera should have a
+    Calibrator object in it to store these things.
+    """
+    def __init__(self, cam_size: tuple, pattern: tuple = PATTERN, m_per_square_side: float = 0.0254):
+        """
+        Args:
+            cam_size: (tuple) The sidelengths of the camera imagery this Calibrator is associated with.
+            pattern: (tuple) The number of squares in each row and column of the calibration board.
+            m_per_square_side: (float) The number of meters per side in each square of the calibration board.
+        """
+        self.pattern = pattern
+        self.cb_in_cb_coords = np.zeros((pattern[0]*pattern[1], 3))
+        self.cb_in_cb_coords[:,:2] = np.mgrid[0:pattern[0], 0:pattern[1]].T.reshape(-1, 2) \
+                                         * m_per_square_side
+        self.points_to_use = [] # List of checkerboard points we are going to use for calibration.
+
+        # Fisher information
+        self.I_total = np.zeros((6,6)) # The total information about the calibration params accumulated so far.
+        self.I_prior = np.eye(6,6) / 0.5 # The prior uncertainty about the calibration parameter values.
+
+        # We use this intrinsic matrix as a starting point and update it as we go.
+        self.K = np.array([[1, 0, cam_size[0]//2],
+                           [0, 1, cam_size[1]//2],
+                           [0, 0,        1      ]])
+        self.distortion_coeffs = np.zeros((5,))
+
+    def run_calibration_pass(self, frame: Frame):
+        """Run a calibration pass with an input Frame object.
+
+        Args:
+            frame: (Frame) The frame we want to run the calibration on.
+        """
+        points = None
+        if frame.frame is not None:
+            points = self.detect_checkerboard(frame.frame)
+        if points is None:
+            return None
+
+        new_info = self.compute_calibration_frame_information(points)
+
+        new_info = self.compute_calibration_information_gain()
+
+    @staticmethod
+    def detect_checkerboard(frame: np.ndarray):
+        """Detects a checkerboard pattern in the frame for calibration.
+        """
+        ret, checkerboard = cv2.findChessboardCornersSB(
+            frame.frame,
+            self.pattern,
+            flags=cv2.CALIB_CB_EXHAUSTIVE | cv2.CALIB_CB_ACCURACY
+        )
+        return checkerboard.reshape(-1, 2) if ret else None
+
+    def compute_calibration_frame_information(self, points: np.ndarray):
+        """Computes Fisher information for a new frame from the standpoint of how much it shrinks the uncertainty
+        of the calibration parameters.
+
+        Args:
+            points: (np.ndarray) The calibration checkerboard points for the frame.
+        """
+        # Solve PnP problem to get pose.
+        ret, rodrigues_rot, translation = cv2.solvePnP(self.cb_in_cb_coords, points, self.K, self.distortion_coeffs,
+                                                       flags=cv2.SOLVEPNP_ITERATIVE)
+        pose = cv2.Rodrigues(rodrigues_rot) # Convert from vector to rotation matrix.
+        pose = np.hstack((pose, translation))
+        if not ret:
+            return None
+        # Get param and pose Jacobians
+        jac_params = self._get_Jacobian_of_corners_wrt_params(points, pose)
+        jac_pose = self._get_Jacobian_of_corners_wrt_pose(points, pose)
+
+        # We don't want information explainable by pose changes.
+        q_pose, _ = np.linalg.qr(jac_pose)
+        jac_params_with_pose_removed = jac_params - q_pose @ q_pose.T @ jac_params
+
+        # Compute information
+        info_params = jac_params_with_pose_removed.T @ np.linalg.inv(self.I_prior) @ jac_params_with_pose_removed
+
+        return info_params
+
+    def compute_calibration_information_gain(self):
+        """Computes the information gain based on the new frame information and the current uncertainty.
+        """
+        pass
+
+    def check_if_calibration_frame_is_informative(self):
+        """Checks whether the latest frame should be added to the calibration set based on the frames we already have.
+        We do this by checking the information gain and comparing it to a minimum gain gate.
+        """
+        pass
+
+    def _get_Jacobian_of_corners_wrt_params(self, points: np.ndarray, pose: np.ndarray):
+        """Computes Jacobian of the corner locations with respect to the calibration parameters. We want this
+        because the information in the scene is computed as I=(J^T)(J)/noise. This is used with the information about
+        calibration parameters with respect to pose, which is given as Iparams = Iparams - proj_Ipose(Iparams).
+
+        We have 6 calibration parameters that we care about: fx, fy, cx, cy, k1, k2.
+        We have 2 camera coordinates: u, v.
+        So we compute the 12 Jacobian components and assemble them into the full matrix.
+
+        Args:
+            points: (np.ndarray) The calibration checkerboard points for the frame.
+            pose: (np.ndarray) 3x4 matrix describing [rotation; translation] in XYZ.
+        """
+        # Pull some parameters for ease of reference.
+        fx, fy = self.K[0.0], self.K[1,1]
+        k1, k2 = self.distortion_coeffs[0], self.distortion_coeffs[1]
+        # Convert corners from CB coordinates to camera coordinates
+        cb_in_camera_coords = self.cb_in_cb_coords[0] @ pose[:2, :2].T + pose[:, 3]
+        xc, yc, zc = cb_in_camera_coords[:, 0], cb_in_camera_coords[:, 1], cb_in_camera_coords[:, 2]
+        xn, yn = xc/zc, yc/zc
+        # Apply distortion model.
+        r2 = xn**2 + yn**2
+        xd, yd = xn*(1 + k1*r2 + k2*(r2**2)), yn*(1 + k1*r2 + k2*(r2**2))
+        # # Apply pinhole lens model.
+        # u, v = fx*xd + cx, fy*yd + cy
+
+        # Now use this to compute Jacobian components.
+        du_dfx, du_dfy, dv_dfx, dv_dfy = xd, 0, 0, yd
+        du_dcx, du_dcy, dv_dcx, dv_dcy = 1, 0, 0, 1
+        du_dk1, dv_dk1 = fx*xn*r2, fy*yn*r2
+        du_dk2, dv_dk2 = fx*xn*(r2**2), fy*yn*(r2**2)
+
+        # Construct the Jacobian.
+        jac_params = np.array([[du_dfx, du_dfy, du_dcx, du_dcy, du_dk1, du_dk2],
+                               [dv_dfx, dv_dfy, dv_dcx, dv_dcy, dv_dk1, dv_dk2]])
+
+        return jac_params
+
+    def _get_Jacobian_of_corners_wrt_pose(self, points: np.ndarray):
+        """Computes Jacobian of the corner locations with respect to the pose. This is used with the information about
+        calibration parameters with respect to pose, which is given as Iparams = Iparams - proj_Ipose(Iparams).
+
+        We have 6 pose parameters: 3 from the Rodrigues rotation vector and 3 from the translation.
+        We have 2 camera coordinates: u, v.
+        So we compute the 12 Jacobian coordinates and assemble them into the full matrix.
+
+        Args:
+            points: (np.ndarray) The calibration checkerboard points for the frame.
+            pose: (np.ndarray) 3x4 matrix describing [rotation; translation] in XYZ.
+        """
+        # Pull some parameters for ease of reference.
+        fx, fy = self.K[0.0], self.K[1,1]
+        k1, k2 = self.distortion_coeffs[0], self.distortion_coeffs[1]
+        # Convert corners from CB coordinates to camera coordinates
+        cb_in_camera_coords = self.cb_in_cb_coords[0] @ pose[:2, :2].T + pose[:, 3]
+        xc, yc, zc = cb_in_camera_coords[:, 0], cb_in_camera_coords[:, 1], cb_in_camera_coords[:, 2]
+        xn, yn = xc/zc, yc/zc
+        # Apply distortion model.
+        r2 = xn**2 + yn**2
+        s = 1 + k1*r2 + k2*(r2**2)
+        q = k1 + 2*k2*r2
+        xd, yd = xn*s, yn*s
+        # # Apply pinhole lens model.
+        # u, v = fx*xd + cx, fy*yd + cy
+
+        # Compute the translation Jacobian components.
+        du_dtx, dv_dtx = fx*(s + 2*q*(xn**2))/zc, fy*(2*xn*yn*q)/zc
+        du_dty, dv_dty = fx*(2*xn*yn*q)/zc, fy*(s + 2*q*(yn**2))/zc
+        du_dtz, dv_dtz = fx*(-xn*s - 2*xn*q*r2)/zc, fy*(-yn*s + 2*yn*q*r2)/zc
+
+        # Compute the rotation Jacobian components.
+        
+
+
+        return None
+
+    def _compute_information_from_Jacobians(self, J_params, J_pose):
+        """Computes the information content of the frame given the Jacobians of the corner locations with respect to the
+        calibration parameters and with respect to the board pose.
+
+        Args:
+            J_params: Jacobian of the corner locations with respect to the calibration parameters.
+            J_pose: Jacobian of the corner locations with respect to the board pose.
+
+        Returns:
+            Information content of the board given existing calibration images.
+        """
+        pass
