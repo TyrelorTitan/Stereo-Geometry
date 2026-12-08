@@ -289,6 +289,9 @@ class Calibrator():
         du_dty, dv_dty = fx*(2*xn*yn*q)/zc, fy*(s + 2*q*(yn**2))/zc
         du_dtz, dv_dtz = fx*(-xn*s - 2*xn*q*r2)/zc, fy*(-yn*s + 2*yn*q*r2)/zc
 
+        du_dt = np.array([du_dtx, du_dty, du_dtz])
+        dv_dt = np.array([dv_dtx, dv_dty, dv_dtz])
+
         # Compute the rotation Jacobian components.
         # Using eqn. III.7 (result 2) from Gallego and Yezzi (2013), it can be shown that:
         #
