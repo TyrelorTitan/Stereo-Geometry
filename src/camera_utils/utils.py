@@ -119,6 +119,7 @@ class Calibrator():
             m_per_square_side: (float) The number of meters per side in each square of the calibration board.
         """
         self.pattern = pattern
+        self.corner_std_dev = np.ones((2,2)) / 0.5
         self.cb_in_cb_coords = np.zeros((pattern[0]*pattern[1], 3))
         self.cb_in_cb_coords[:,:2] = np.mgrid[0:pattern[0], 0:pattern[1]].T.reshape(-1, 2) \
                                          * m_per_square_side
@@ -126,7 +127,8 @@ class Calibrator():
 
         # Fisher information
         self.I_total = np.zeros((6,6)) # The total information about the calibration params accumulated so far.
-        self.I_prior = np.eye(6,6) / 0.5 # The prior uncertainty about the calibration parameter values.
+        self.I_prior = np.eye(6,6) # The prior uncertainty about the calibration parameter values.
+        self.I_total += self.I_prior # Total is just the prior to begin with. This gets refined over time.
 
         # We use this intrinsic matrix as a starting point and update it as we go.
         self.K = np.array([[1, 0, cam_size[0]//2],
@@ -150,12 +152,17 @@ class Calibrator():
 
         new_info = self.compute_calibration_information_gain()
 
-    @staticmethod
-    def detect_checkerboard(frame: np.ndarray):
+    def detect_checkerboard(self, frame: np.ndarray):
         """Detects a checkerboard pattern in the frame for calibration.
+
+        Args:
+            frame: (np.ndarray) The array we want to detect the checkerboard in.
+
+        Returns:
+            Nx2 matrix with the (row, col) coordinates of the corner locations, or None if detection failed.
         """
         ret, checkerboard = cv2.findChessboardCornersSB(
-            frame.frame,
+            frame,
             self.pattern,
             flags=cv2.CALIB_CB_EXHAUSTIVE | cv2.CALIB_CB_ACCURACY
         )
@@ -167,6 +174,9 @@ class Calibrator():
 
         Args:
             points: (np.ndarray) The calibration checkerboard points for the frame.
+
+        Returns:
+            The 6x6 Fisher Information matrix over u and v for this frame.
         """
         # Solve PnP problem to get pose.
         ret, rodrigues_rot, translation = cv2.solvePnP(self.cb_in_cb_coords, points, self.K, self.distortion_coeffs,
@@ -184,20 +194,27 @@ class Calibrator():
         jac_params_with_pose_removed = jac_params - q_pose @ q_pose.T @ jac_params
 
         # Compute information
-        info_params = jac_params_with_pose_removed.T @ np.linalg.inv(self.I_prior) @ jac_params_with_pose_removed
+        info_params = jac_params_with_pose_removed.T @ np.linalg.inv(self.corner_std_dev) @ jac_params_with_pose_removed
 
         return info_params
 
-    def compute_calibration_information_gain(self):
-        """Computes the information gain based on the new frame information and the current uncertainty.
-        """
-        pass
+    def compute_calibration_information_gain(self, new_info: np.ndarray):
+        """We use the log(det(.)) approach rather than the trace approach, since we want to minimize error in all
+        directions.
 
-    def check_if_calibration_frame_is_informative(self):
+        Args:
+            new_info: (np.ndarray) The 6x6 Fisher information matrix for the new frame.
+
+        Returns:
+            The information gain obtained by adding this new frame into the calibration.
+        """
+        return 0.5 * (np.log(np.linalg.det(self.I_total + new_info)) - np.log(np.linalg.det(self.I_total)))
+
+    def check_if_calibration_frame_is_informative(self, info_frame: np.ndarray):
         """Checks whether the latest frame should be added to the calibration set based on the frames we already have.
         We do this by checking the information gain and comparing it to a minimum gain gate.
         """
-        pass
+    pass
 
     def _get_Jacobian_of_corners_wrt_params(self, points: np.ndarray, pose: np.ndarray):
         """Computes Jacobian of the corner locations with respect to the calibration parameters. We want this
