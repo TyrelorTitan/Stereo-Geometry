@@ -8,9 +8,8 @@
 #   5) Give each keypoint and the object itself a Kalman filter, if they don't already have one.
 #       - The keypoint trackers track relative position on the object.
 #       - The object tracker tracks scale and pose.
-#   6) As the object moves, we'll build up a model of all keypoints on the object.
-#   7) Build a mesh between keypoints to fill in the gaps on the object.
-#   8) At a certain point, we have a good model, so we can save it for visualization later.
+#   6) As the object moves, we save stereo pairs and feed them into a Gaussian splat optimizer, which will try to fit
+#      a cloud of 3D Gaussians to the data collected.
 #
 # In this script, we display both one camera's view of the scene as well as the current object model.
 
