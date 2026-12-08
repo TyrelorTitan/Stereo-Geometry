@@ -237,7 +237,7 @@ class Calibrator():
 
         return jac_params
 
-    def _get_Jacobian_of_corners_wrt_pose(self, points: np.ndarray):
+    def _get_Jacobian_of_corners_wrt_pose(self, points: np.ndarray, pose: np.ndarray):
         """Computes Jacobian of the corner locations with respect to the pose. This is used with the information about
         calibration parameters with respect to pose, which is given as Iparams = Iparams - proj_Ipose(Iparams).
 
@@ -253,7 +253,10 @@ class Calibrator():
         fx, fy = self.K[0.0], self.K[1,1]
         k1, k2 = self.distortion_coeffs[0], self.distortion_coeffs[1]
         # Convert corners from CB coordinates to camera coordinates
-        cb_in_camera_coords = self.cb_in_cb_coords[0] @ pose[:2, :2].T + pose[:, 3]
+        rotation_matrix = pose[:2, :2]
+        translation_vector = pose[:, 3]
+        cb_rotated = self.cb_in_cb_coords[0] @ rotation_matrix.T
+        cb_in_camera_coords = cb_rotated + translation_vector
         xc, yc, zc = cb_in_camera_coords[:, 0], cb_in_camera_coords[:, 1], cb_in_camera_coords[:, 2]
         xn, yn = xc/zc, yc/zc
         # Apply distortion model.
@@ -270,10 +273,61 @@ class Calibrator():
         du_dtz, dv_dtz = fx*(-xn*s - 2*xn*q*r2)/zc, fy*(-yn*s + 2*yn*q*r2)/zc
 
         # Compute the rotation Jacobian components.
-        
+        # Using eqn. III.7 (result 2) from Gallego and Yezzi (2013), it can be shown that:
+        #
+        #                       du/dr = Cm @ (cb_rotated.cross(grad_u))
+        #
+        # Where Cm are the stacked vectors, one per direction, where each vector is read off from the components of the
+        # skew-symmetric matrix in III.7 (call it C_i for direction i), such that dR/dr_i = C_i @ R. Note that for each
+        # row Cm_i in Cm, for vector A, we have C_i @ A = Cm_i.cross(A).
 
+        # First we need to compute grad(u) and grad(v).
+        ds_dxc = 4*k1*xn + 4*k2*xn*r2
+        ds_dyc = 4*k1*yn + 4*k2*yn*r2
+        ds_dzc = (4*k1*r2 + 4*k2*(r2**2))/zc
 
-        return None
+        du_dxc = fx*(s/zc + xn*ds_dxc)
+        du_dyc = fx*ds_dyc
+        du_dzc = fx*xn*(ds_dzc - s)/zc
+        dv_dxc = fy*ds_dxc
+        dv_dyc = fy*(s/zc + yn*ds_dyc)
+        dv_dzc = fy*yn*(ds_dzc - s)/zc
+
+        grad_u = np.concatenate((du_dxc[None,:,:], du_dyc[None,:,:], du_dzc[None,:,:]), axis=0)
+        grad_v = np.concatenate((dv_dxc[None,:,:], dv_dyc[None,:,:], dv_dzc[None,:,:]), axis=0)
+
+        # Define a helper function for this next step.
+        def make_skew_symmetric_matrix(v):
+            """Turns a vector into a skew-symmetric matrix."""
+            return np.array([[0, -v[2], v[1]],
+                             [v[2], 0, -v[0]],
+                             [-v[1], v[0], 0]])
+        # Now we compute Cm.
+        axis, angle = cv2.Rodrigues(rotation_matrix)
+        rodrigues_vector = angle * axis
+        r_cross = make_skew_symmetric_matrix(rodrigues_vector)
+        cross_term_x = make_skew_symmetric_matrix(np.cross(rodrigues_vector, (np.eye(3) - rotation_matrix)[:,0]))
+        cross_term_y = make_skew_symmetric_matrix(np.cross(rodrigues_vector, (np.eye(3) - rotation_matrix)[:,1]))
+        cross_term_z = make_skew_symmetric_matrix(np.cross(rodrigues_vector, (np.eye(3) - rotation_matrix)[:,2]))
+
+        C_x = (rodrigues_vector[0] * r_cross + cross_term_x) / angle
+        C_y = (rodrigues_vector[1] * r_cross + cross_term_y) / angle
+        C_z = (rodrigues_vector[2] * r_cross + cross_term_z) / angle
+
+        Cm_x = np.array([C_x[2,1], C_x[0,2], C_x[1,0]])
+        Cm_y = np.array([C_y[2,1], C_y[0,2], C_y[1,0]])
+        Cm_z = np.array([C_z[2,1], C_z[0,2], C_z[1,0]])
+
+        Cm = np.vstack((Cm_x, Cm_y, Cm_z))
+
+        # Combine into the rotation Jacobian components.
+        du_dr = Cm @ np.cross(cb_rotated, grad_u)
+        dv_dr = Cm @ np.cross(cb_rotated, grad_v)
+
+        # Assemble full pose Jacobian.
+        J_pose = np.vstack((np.hstack((du_dr, du_dt)), np.hstack(dv_dr, dv_dt)))
+
+        return J_pose
 
     def _compute_information_from_Jacobians(self, J_params, J_pose):
         """Computes the information content of the frame given the Jacobians of the corner locations with respect to the
